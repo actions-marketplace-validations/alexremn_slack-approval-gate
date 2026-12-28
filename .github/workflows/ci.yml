@@ -1,10 +1,15 @@
 name: CI
 
+# Pull requests only: main is not re-tested, and release.yml verifies every tag.
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+# A new push to a pull request cancels the run it replaces.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -14,10 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -41,3 +46,6 @@ jobs:
             git diff dist/
             exit 1
           fi
+
+      - name: Run the bundle against a fake Slack
+        run: npm run test:e2e

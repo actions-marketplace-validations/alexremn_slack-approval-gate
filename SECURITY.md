@@ -10,7 +10,7 @@ tags are not maintained.
 Do **not** open a public issue for security problems.
 
 Report privately via GitHub's [Security Advisories](https://github.com/alexremn/slack-approval-gate/security/advisories/new),
-or email **alexander.remniov@gmail.com**.
+or email **security@doneright.dev**.
 
 Please include:
 
@@ -18,7 +18,7 @@ Please include:
 - Steps to reproduce or a proof of concept.
 - Affected version / commit.
 
-You can expect an initial response within 7 days. Once confirmed, a fix and a
+You will get an answer as early as possible, within a week at the latest. Once confirmed, a fix and a
 patched release tag will follow, and you will be credited unless you prefer to
 stay anonymous.
 

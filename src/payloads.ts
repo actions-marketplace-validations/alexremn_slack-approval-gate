@@ -12,6 +12,19 @@ export function hasPayload(p: MessagePayload | Record<string, unknown> | undefin
   return false;
 }
 
+const SECTION_TEXT_MAX = 3000;
+
+/**
+ * The blocks to show above the buttons. Slack displays only blocks once a
+ * message has any, so a text-only payload has to become a block to be seen.
+ */
+export function baseMessageBlocks(p: MessagePayload): unknown[] {
+  if (Array.isArray(p.blocks) && p.blocks.length > 0) return p.blocks;
+  const chunks = p.text?.match(new RegExp(`[^]{1,${SECTION_TEXT_MAX}}`, "g")) ?? [];
+  // Slack refuses sections with blank text.
+  return chunks.filter(c => c.trim()).map(text => ({ type: "section", text: { type: "mrkdwn", text } }));
+}
+
 export function escapeMrkdwn(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -25,6 +38,8 @@ export interface GithubContext {
   workflow: string;
   runnerOs: string;
   actor: string;
+  /** Who started this attempt; differs from actor when someone else re-ran it. */
+  triggeringActor: string;
   refName: string;
   sha: string;
 }
@@ -39,6 +54,7 @@ export function readGithubContext(): GithubContext {
     workflow: process.env.GITHUB_WORKFLOW || "",
     runnerOs: process.env.RUNNER_OS || "",
     actor: process.env.GITHUB_ACTOR || "",
+    triggeringActor: process.env.GITHUB_TRIGGERING_ACTOR || "",
     refName: process.env.GITHUB_REF_NAME || "",
     sha: process.env.GITHUB_SHA || "",
   };
@@ -53,18 +69,27 @@ export function defaultMainPayload(ctx: GithubContext): MessagePayload {
     ? `${escapeMrkdwn(ctx.workflow)} #${ctx.runNumber}${attemptSuffix}`
     : escapeMrkdwn(ctx.workflow);
 
+  const userLink = (login: string) =>
+    `<${ctx.serverUrl}/${login}|${escapeMrkdwn(login)}>`;
+  const rerunBy =
+    ctx.triggeringActor && ctx.triggeringActor !== ctx.actor
+      ? `, re-run by ${userLink(ctx.triggeringActor)}`
+      : "";
+
   const fields: Array<{ type: "mrkdwn"; text: string }> = [
     { type: "mrkdwn", text: `*Repository*\n<${repoUrl}|${escapeMrkdwn(ctx.repo)}>` },
     { type: "mrkdwn", text: `*Workflow*\n<${runUrl}|${workflowLabel}>` },
     {
       type: "mrkdwn",
-      text: `*Triggered by*\n<${ctx.serverUrl}/${ctx.actor}|${escapeMrkdwn(ctx.actor)}>`,
+      text: `*Triggered by*\n${userLink(ctx.actor)}${rerunBy}`,
     },
   ];
   if (ctx.refName) {
+    // Ref names may contain `<`, `>` and `|`, which would break out of the link.
+    const refPath = ctx.refName.split("/").map(encodeURIComponent).join("/");
     fields.push({
       type: "mrkdwn",
-      text: `*Branch*\n<${repoUrl}/tree/${ctx.refName}|${escapeMrkdwn(ctx.refName)}>`,
+      text: `*Branch*\n<${repoUrl}/tree/${refPath}|${escapeMrkdwn(ctx.refName)}>`,
     });
   }
   if (ctx.sha) {
@@ -76,7 +101,7 @@ export function defaultMainPayload(ctx: GithubContext): MessagePayload {
   }
 
   return {
-    text: `Approval required: ${ctx.workflow} in ${ctx.repo}`,
+    text: `Approval required: ${escapeMrkdwn(ctx.workflow)} in ${escapeMrkdwn(ctx.repo)}`,
     blocks: [
       {
         type: "header",
@@ -94,6 +119,7 @@ export interface ApprovalReplyState {
   minimumCount: number;
   remaining: string[];
   approved: string[];
+  rejected: string[];
   approveActionId: string;
   rejectActionId: string;
 }
@@ -111,6 +137,9 @@ export function renderApprovalReply(state: ApprovalReplyState): unknown[] {
   ];
   if (state.approved.length > 0) {
     lines.push(`*Approved by:* ${state.approved.map(v => `<@${v}>`).join(", ")}`);
+  }
+  if (state.rejected.length > 0) {
+    lines.push(`*Rejected by:* ${mentionList(state.rejected)}`);
   }
   return [
     {
@@ -170,7 +199,7 @@ export type Outcome = "approved" | "rejected" | "canceled" | "timed-out";
 export function renderFinalStatus(
   outcome: Outcome,
   approvers: string[],
-  rejectedBy?: string,
+  rejecters: string[] = [],
 ): unknown[] {
   let text: string;
   switch (outcome) {
@@ -182,7 +211,7 @@ export function renderFinalStatus(
           : "");
       break;
     case "rejected":
-      text = `Rejected${rejectedBy ? ` by <@${rejectedBy}>` : ""} :x:`;
+      text = `Rejected${rejecters.length > 0 ? ` by ${mentionList(rejecters)}` : ""} :x:`;
       break;
     case "canceled":
       text = "Canceled :radio_button: :leftwards_arrow_with_hook:";

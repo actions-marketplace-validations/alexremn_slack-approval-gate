@@ -181,7 +181,74 @@ describe("loadConfig", () => {
     setInput("self-approval-slack-id", APPROVER_B);
     const c = loadConfig();
     expect(c.preventSelfApproval).toBe(true);
-    expect(c.selfApprovalSlackId).toBe(APPROVER_B);
+    expect(c.selfApprovalSlackIds).toEqual([APPROVER_B]);
+  });
+
+  it("accepts the largest timeout-minutes a Node timer can hold", () => {
+    setInput("approvers", APPROVER_A);
+    setInput("timeout-minutes", "35791");
+    expect(loadConfig().timeoutMs).toBe(35791 * 60_000);
+  });
+
+  it("rejects timeout-minutes beyond the Node timer limit (would fire immediately)", () => {
+    setInput("approvers", APPROVER_A);
+    setInput("timeout-minutes", "35792");
+    expect(() => loadConfig()).toThrow(/timeout-minutes must be at most 35791/);
+  });
+
+  it("rejects a quorum that is unreachable once self-approval is blocked", () => {
+    setInput("approvers", `${APPROVER_A},${APPROVER_B}`);
+    setInput("minimum-approval-count", "2");
+    setInput("prevent-self-approval", "true");
+    setInput("self-approval-slack-id", APPROVER_A);
+    expect(() => loadConfig()).toThrow(/minimum-approval-count \(2\) is unreachable/);
+  });
+
+  it("accepts a quorum reachable without the self-approver", () => {
+    setInput("approvers", `${APPROVER_A},${APPROVER_B},${APPROVER_C}`);
+    setInput("minimum-approval-count", "2");
+    setInput("prevent-self-approval", "true");
+    setInput("self-approval-slack-id", APPROVER_A);
+    expect(loadConfig().minimumApprovalCount).toBe(2);
+  });
+
+  it("ignores self-approval-slack-id for quorum when prevent-self-approval is off", () => {
+    setInput("approvers", APPROVER_A);
+    setInput("self-approval-slack-id", APPROVER_A);
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  function captureStdout(fn: () => void): string {
+    const writes: string[] = [];
+    const spy = jest.spyOn(process.stdout, "write")
+      .mockImplementation((chunk: any) => { writes.push(String(chunk)); return true; });
+    try { fn(); } finally { spy.mockRestore(); }
+    return writes.join("");
+  }
+
+  it.each([
+    ["empty", ""],
+    ["whitespace-only", "   "],
+  ])("prevent-self-approval with %s self-approval-slack-id runs, with a titled warning naming the actor", (_label, id) => {
+    setInput("approvers", APPROVER_A);
+    setInput("prevent-self-approval", "true");
+    setInput("self-approval-slack-id", id);
+    process.env.GITHUB_ACTOR = "alice";
+    process.env.GITHUB_TRIGGERING_ACTOR = "alice";
+    let c: ReturnType<typeof loadConfig> | undefined;
+    const out = captureStdout(() => { c = loadConfig(); });
+    expect(c!.preventSelfApproval).toBe(true);
+    expect(c!.selfApprovalSlackIds).toEqual([]);
+    expect(out).toContain("::warning title=Self-approval not prevented::");
+    expect(out).toMatch(/self-approval is NOT blocked: alice can approve this run/);
+  });
+
+  it("does not warn when self-approval-slack-id is set", () => {
+    process.env.GITHUB_TRIGGERING_ACTOR = process.env.GITHUB_ACTOR = "alice";
+    setInput("approvers", APPROVER_A);
+    setInput("prevent-self-approval", "true");
+    setInput("self-approval-slack-id", APPROVER_B);
+    expect(captureStdout(() => loadConfig())).not.toContain("Self-approval not prevented");
   });
 
   it("rejects malformed self-approval-slack-id", () => {
@@ -189,5 +256,52 @@ describe("loadConfig", () => {
     setInput("prevent-self-approval", "true");
     setInput("self-approval-slack-id", "not-a-user");
     expect(() => loadConfig()).toThrow(/self-approval-slack-id/);
+  });
+
+  it("ignores whitespace around tokens and channel id, as pasted into secrets", () => {
+    setInput("approvers", APPROVER_A);
+    process.env.SLACK_BOT_TOKEN = "xoxb-test\n";
+    process.env.SLACK_APP_TOKEN = " xapp-test ";
+    process.env.SLACK_CHANNEL_ID = `${CHANNEL}\n`;
+    expect(loadConfig()).toMatchObject({
+      slackBotToken: "xoxb-test", slackAppToken: "xapp-test", channelId: CHANNEL,
+    });
+  });
+
+  it.each([
+    ['{"attachments":[{"text":"hi"}]}', true],
+    ['{"text":"hi"}', false],
+    ["{}", false],
+  ])("payload %s: warns that it is ignored = %s", (payload, warns) => {
+    setInput("approvers", APPROVER_A);
+    setInput("success-message-payload", payload);
+    const out = captureStdout(() => loadConfig());
+    expect(out.includes("Input success-message-payload is ignored")).toBe(warns);
+  });
+
+  it("bars every listed self-approver and counts them all out of the quorum", () => {
+    setInput("approvers", [APPROVER_A, APPROVER_B, APPROVER_C].join(","));
+    setInput("prevent-self-approval", "true");
+    setInput("self-approval-slack-id", `${APPROVER_A}, ${APPROVER_B}`);
+    expect(loadConfig().selfApprovalSlackIds).toEqual([APPROVER_A, APPROVER_B]);
+    setInput("minimum-approval-count", "2");
+    expect(() => loadConfig()).toThrow(/unreachable.*leaving 1 eligible/);
+  });
+
+  it.each([
+    ["one lookup came back empty", `${APPROVER_A},`, "alice", true],
+    ["someone else re-ran it and only one id is given", APPROVER_A, "bob", true],
+    ["someone else re-ran it and both ids are given", `${APPROVER_A},${APPROVER_B}`, "bob", false],
+    ["both actors map to one Slack user", `${APPROVER_A},${APPROVER_A}`, "bob", false],
+    ["one person started it and one id is given", APPROVER_A, "alice", false],
+  ])("partly prevented self-approval warning: %s", (_case, ids, rerunBy, warns) => {
+    setInput("approvers", `${APPROVER_A},${APPROVER_B},${APPROVER_C}`);
+    setInput("prevent-self-approval", "true");
+    setInput("self-approval-slack-id", ids);
+    process.env.GITHUB_ACTOR = "alice";
+    process.env.GITHUB_TRIGGERING_ACTOR = rerunBy;
+    const out = captureStdout(() => loadConfig());
+    expect(out.includes("title=Self-approval only partly prevented")).toBe(warns);
+    expect(out).not.toContain("Self-approval not prevented");
   });
 });
